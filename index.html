@@ -605,6 +605,11 @@ input, button, select, textarea { font-family: inherit; }
 
 #drawingCanvas.tool-select { cursor: default; }
 #drawingCanvas.tool-eraser { cursor: not-allowed; }
+/* The razor's hotspot sits exactly on the vertical cut line drawn in the
+   cursor, so the blade you see is the blade that lands. */
+#drawingCanvas.tool-razor {
+  cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='28' height='28' viewBox='0 0 28 28'%3E%3Cpath d='M14 11.5v15.5' stroke='%23E64A19' stroke-width='1.6' stroke-dasharray='2 3' stroke-linecap='round'/%3E%3Cpath d='M8 2.5h12l-2.6 8h-6.8L8 2.5z' fill='%23FFFFFF' stroke='%23E64A19' stroke-width='1.6' stroke-linejoin='round'/%3E%3Cpath d='M10.8 5.4h6.4' stroke='%23E64A19' stroke-width='1.3' stroke-linecap='round'/%3E%3C/svg%3E") 14 14, crosshair;
+}
 
 .canvas-hint {
   position: absolute;
@@ -1732,6 +1737,11 @@ input, button, select, textarea { font-family: inherit; }
       <button class="tool-btn" data-tool="split" type="button" title="Split a bar into equal units — click a bar (S)">
         <svg viewBox="0 0 24 24"><rect x="3" y="8" width="18" height="8" rx="1"/><path d="M9 8v8M15 8v8"/></svg>
         <span class="tool-label">Split</span>
+      </button>
+
+      <button class="tool-btn" data-tool="razor" type="button" title="Razor — a vertical cut: hover to preview the dotted line, click to break the bar in two at exactly that point (R). Shift+click cuts every bar the line crosses.">
+        <svg viewBox="0 0 24 24"><path d="M5 2.5h14l-3 8H8l-3-8z"/><path d="M9.2 5.6h5.6"/><path d="M12 13v8.5" stroke-dasharray="2.2 2.8"/></svg>
+        <span class="tool-label">Razor</span>
       </button>
 
       <button class="tool-btn" data-tool="shade" type="button" title="Shade / unshade a unit — click a unit (H)">
@@ -5106,6 +5116,7 @@ function updateCanvasHint() {
     bar: 'Click and drag to draw a bar',
     select: 'Click a shape, or drag a box round several · Shift+click adds one · Ctrl+A selects all · drag to move (hold Shift to keep it straight, Ctrl to duplicate) · Ctrl+C/V, Ctrl+D, Delete',
     split: 'Click a bar to split it into equal units',
+    razor: 'Hover to line the dotted blade up, then click to cut the bar in two right there — it snaps onto a unit line when you are close · Shift+click cuts every bar the line crosses',
     shade: 'Click a unit to shade or unshade it',
     label: 'Click anywhere, type your label, then press Enter — use "?" for the unknown',
     brace: 'Drag across or DOWN — dip the drag the way you want it to open (up/down/left/right). Press F to flip a selected brace.',
@@ -5310,6 +5321,19 @@ canvasSvg.addEventListener('pointerdown', function (event) {
       setSelection(appState.selectedIds);   // drops the erased id
       renderAllElements();
     }
+  } else if (tool === 'razor') {
+    if (event.pointerType === 'touch') {
+      /* A finger covers the very point it is aiming at, so on touch the
+         press only aims: the dotted line follows the finger and the cut
+         happens on lift. Mouse and stylus cut on the click itself. */
+      pointerSession = { mode: 'razorAim' };
+      razorHover = { point: point, shift: false };
+      drawRazorPreview();
+    } else {
+      razorHover = { point: point, shift: event.shiftKey };
+      performRazorCut(razorPlan(point, event.shiftKey));
+      drawRazorPreview();
+    }
   } else if (tool === 'split') {
     var barTarget = hitTest(event.target);
     if (barTarget && barTarget.type === 'bar') {
@@ -5375,6 +5399,9 @@ canvasSvg.addEventListener('pointermove', function (event) {
   } else if (pointerSession.mode === 'drawAlign') {
     var guideEnd = resolveDottedEnd(pointerSession.startX, pointerSession.startY, point);
     drawPreviewAlign(pointerSession.startX, pointerSession.startY, guideEnd.x, guideEnd.y);
+  } else if (pointerSession.mode === 'razorAim') {
+    razorHover = { point: point, shift: false };
+    drawRazorPreview();
   } else if (pointerSession.mode === 'marquee') {
     drawPreviewMarquee(pointerSession.startX, pointerSession.startY, point.x, point.y);
   } else if (pointerSession.mode === 'move') {
@@ -5532,6 +5559,11 @@ canvasSvg.addEventListener('pointerup', function (event) {
       });
       renderAllElements();
     }
+  } else if (pointerSession.mode === 'razorAim') {
+    // Touch aiming: the blade lands where the finger lifted
+    performRazorCut(razorPlan(point, false));
+    razorHover = null;          // no hover on touch, so drop the guide line
+    drawRazorPreview();         // leaves just the fading cut mark
   } else if (pointerSession.mode === 'marquee') {
     // Everything the band touched joins the selection
     var swept = elementsIntersecting(
@@ -5783,6 +5815,284 @@ function elementsIntersecting(x1, y1, x2, y2) {
 function clearPreview() {
   while (previewLayer.firstChild) { previewLayer.removeChild(previewLayer.firstChild); }
 }
+
+/* ── Razor: a vertical cut, exactly where you click ───────────────────
+   Hovering with the razor draws a dotted line straight down the canvas
+   and a bolder dotted mark across whichever bar it crosses. Clicking
+   breaks that bar into two bars at precisely that x.
+
+   Accuracy is the entire point of this tool, so the preview and the cut
+   run through ONE function — razorPlan(). The dotted line you are
+   looking at IS the blade position; there is no second, slightly
+   different rounding step at commit time. The only movement the tool
+   ever applies is the magnet below, and that is drawn before you
+   click, never after.  */
+
+var RAZOR_MAGNET = 4;        /* viewBox px — this close to a unit line and
+                                the blade locks onto it, so a cut meant for
+                                a unit boundary lands on it perfectly */
+var RAZOR_MIN_PIECE = 4;     // a cut must leave at least this much either side
+var RAZOR_UNIT_TOLERANCE = 0.05;   // px — "the blade really is on a unit line"
+var RAZOR_FLASH_MS = 420;
+var RAZOR_INK = '#E64A19';
+var RAZOR_LOCK_INK = '#2E7D32';
+
+var razorHover = null;       // { point, shift } — last known razor position
+var razorFlash = null;       // { x, spans, until } — the fading mark of a cut
+var razorFlashTimer = null;
+
+/* Topmost bar under a point. Walks backwards because later elements are
+   painted last, so the last match is the one the eye sees on top. */
+function barAtPoint(point) {
+  for (var i = appState.elements.length - 1; i >= 0; i--) {
+    var el = appState.elements[i];
+    if (el.type !== 'bar') { continue; }
+    if (point.x >= el.x && point.x <= el.x + el.w &&
+        point.y >= el.y && point.y <= el.y + el.h) { return el; }
+  }
+  return null;
+}
+
+/* Pull the blade onto a unit line when it is within a few px of one.
+   Without this, cutting "between unit 2 and unit 3" by eye would leave
+   a hair of unit 2 behind on the right-hand piece. */
+function razorMagnet(bar, rawX) {
+  if (!bar) { return { x: rawX, locked: false }; }
+  var units = bar.units || 1;
+  if (units < 2) { return { x: rawX, locked: false }; }
+  var unitWidth = bar.w / units;
+  var index = Math.round((rawX - bar.x) / unitWidth);
+  if (index < 1 || index > units - 1) { return { x: rawX, locked: false }; }
+  var lineX = bar.x + index * unitWidth;
+  if (Math.abs(lineX - rawX) <= RAZOR_MAGNET) { return { x: lineX, locked: true }; }
+  return { x: rawX, locked: false };
+}
+
+/* Screen-to-canvas conversion leaves float dust — a pointer sitting on
+   x = 300 arrives as 299.99703…. Trimming to a hundredth of a pixel
+   keeps the stored model tidy without moving the blade anywhere the eye
+   could follow. The preview is trimmed by the same call, so the line
+   drawn and the line cut stay identical. A magnet-locked x is left
+   alone: it comes from exact unit arithmetic and must stay exact. */
+function razorTrim(value) {
+  return Math.round(value * 100) / 100;
+}
+
+/* Everything a razor click will do, worked out once and used for both
+   the preview and the cut. */
+function razorPlan(point, cutEverything) {
+  var host = barAtPoint(point);
+  var magnet = razorMagnet(host, point.x);
+  var cutX = magnet.locked ? magnet.x : razorTrim(magnet.x);
+  var candidates = [];
+  if (cutEverything) {
+    for (var i = 0; i < appState.elements.length; i++) {
+      if (appState.elements[i].type === 'bar') { candidates.push(appState.elements[i]); }
+    }
+  } else if (host) {
+    candidates.push(host);
+  }
+  var targets = [];
+  for (var c = 0; c < candidates.length; c++) {
+    var bar = candidates[c];
+    // Refuse a cut that would leave a sliver — it is almost always a miss
+    if (cutX - bar.x >= RAZOR_MIN_PIECE && (bar.x + bar.w) - cutX >= RAZOR_MIN_PIECE) {
+      targets.push(bar);
+    }
+  }
+  return { x: cutX, targets: targets, locked: magnet.locked, host: host };
+}
+
+function unitIndexAt(bar, x) {
+  var units = bar.units || 1;
+  var index = Math.floor((x - bar.x) / (bar.w / units));
+  return Math.max(0, Math.min(units - 1, index));
+}
+
+/* Break one bar in two at cutX. Returns [left, right]. */
+function sliceBarAtX(bar, cutX) {
+  var units = bar.units || 1;
+  var shaded = bar.shaded || [];
+  var unitWidth = bar.w / units;
+  var raw = (cutX - bar.x) / unitWidth;
+  var nearest = Math.round(raw);
+  /* A cut on a unit line keeps the unit grid intact: the pieces simply
+     inherit the units either side of the blade, so nothing shifts by so
+     much as a pixel. Anywhere else the equal-unit grid cannot survive,
+     so each piece becomes a plain one-unit bar of exactly the right
+     width. */
+  var onUnitLine = nearest >= 1 && nearest <= units - 1 &&
+                   Math.abs(raw - nearest) * unitWidth <= RAZOR_UNIT_TOLERANCE;
+
+  var cut = onUnitLine ? bar.x + nearest * unitWidth : cutX;
+  var leftWidth = cut - bar.x;
+
+  var left = {
+    id: newElementId(), type: 'bar',
+    x: bar.x, y: bar.y, w: leftWidth, h: bar.h,
+    units: onUnitLine ? nearest : 1, shaded: [], color: bar.color
+  };
+  var right = {
+    id: newElementId(), type: 'bar',
+    // Derived from the same single `cut`, so the two pieces meet exactly:
+    // no hairline gap, no overlap, and together they still measure bar.w.
+    x: cut, y: bar.y, w: bar.w - leftWidth, h: bar.h,
+    units: onUnitLine ? units - nearest : 1, shaded: [], color: bar.color
+  };
+
+  function carryLabel(piece, index, text) {
+    if (!text) { return; }
+    if (!piece.labels) { piece.labels = {}; }
+    piece.labels[index] = text;
+  }
+
+  if (onUnitLine) {
+    for (var i = 0; i < units; i++) {
+      var piece = i < nearest ? left : right;
+      var pieceIndex = i < nearest ? i : i - nearest;
+      if (shaded.indexOf(i) !== -1) { piece.shaded.push(pieceIndex); }
+      carryLabel(piece, pieceIndex, bar.labels && bar.labels[i]);
+    }
+  } else {
+    // Each piece takes on the shading and wording of the unit its own
+    // centre now sits in — the unit it is mostly made of.
+    var pieces = [
+      { piece: left, centre: bar.x + leftWidth / 2 },
+      { piece: right, centre: cut + right.w / 2 }
+    ];
+    for (var p = 0; p < pieces.length; p++) {
+      var sourceUnit = unitIndexAt(bar, pieces[p].centre);
+      if (shaded.indexOf(sourceUnit) !== -1) { pieces[p].piece.shaded.push(0); }
+      carryLabel(pieces[p].piece, 0, bar.labels && bar.labels[sourceUnit]);
+    }
+  }
+
+  return [left, right];
+}
+
+function performRazorCut(plan) {
+  if (!plan || !plan.targets.length) { return false; }
+  pushUndoSnapshot();
+  var spans = [];
+  for (var i = 0; i < plan.targets.length; i++) {
+    var bar = plan.targets[i];
+    var at = appState.elements.indexOf(bar);
+    if (at === -1) { continue; }
+    spans.push({ y: bar.y, h: bar.h });
+    // Spliced in place so the two pieces keep the original's stacking order
+    var pieces = sliceBarAtX(bar, plan.x);
+    appState.elements.splice(at, 1, pieces[0], pieces[1]);
+  }
+  if (!spans.length) { return false; }
+  clearSelection();
+  renderAllElements();
+  razorFlash = { x: plan.x, spans: spans, until: Date.now() + RAZOR_FLASH_MS };
+  if (razorFlashTimer) { clearTimeout(razorFlashTimer); }
+  razorFlashTimer = setTimeout(function () {
+    razorFlashTimer = null;
+    razorFlash = null;
+    drawRazorPreview();
+  }, RAZOR_FLASH_MS);
+  return true;
+}
+
+function razorLine(x, y1, y2, options) {
+  return makeNode('line', {
+    x1: x, y1: y1, x2: x, y2: y2,
+    stroke: options.ink, 'stroke-width': options.width,
+    'stroke-dasharray': options.dash,
+    'stroke-linecap': 'round',
+    opacity: options.opacity === undefined ? 1 : options.opacity,
+    'pointer-events': 'none'
+  });
+}
+
+/* Small blade ticks pointing into the bar, so the cut mark reads as a
+   blade rather than as another guide line. */
+function razorTick(x, y, pointingDown) {
+  var tip = pointingDown ? y + 6 : y - 6;
+  return makeNode('path', {
+    d: 'M' + (x - 4.2) + ' ' + y + 'L' + (x + 4.2) + ' ' + y + 'L' + x + ' ' + tip + 'Z',
+    fill: RAZOR_INK, stroke: 'none', 'pointer-events': 'none'
+  });
+}
+
+function drawRazorPreview() {
+  if (appState.activeTool !== 'razor') { return; }
+  clearPreview();
+
+  if (razorFlash && Date.now() < razorFlash.until) {
+    for (var f = 0; f < razorFlash.spans.length; f++) {
+      var span = razorFlash.spans[f];
+      previewLayer.appendChild(razorLine(
+        razorFlash.x, span.y - 9, span.y + span.h + 9,
+        { ink: RAZOR_INK, width: 2.8, dash: 'none', opacity: 0.9 }
+      ));
+    }
+  }
+
+  if (!razorHover) { return; }
+  var plan = razorPlan(razorHover.point, razorHover.shift);
+  var willCut = plan.targets.length > 0;
+
+  // The full-height guide: where the blade is, all the way down
+  previewLayer.appendChild(razorLine(plan.x, 0, 460, {
+    ink: willCut ? RAZOR_INK : '#9E9E9E',
+    width: 1.3, dash: '2.5 5', opacity: willCut ? 0.5 : 0.45
+  }));
+
+  for (var t = 0; t < plan.targets.length; t++) {
+    var bar = plan.targets[t];
+    previewLayer.appendChild(razorLine(plan.x, bar.y - 7, bar.y + bar.h + 7, {
+      ink: RAZOR_INK, width: 2.2, dash: '4.5 3.5'
+    }));
+    previewLayer.appendChild(razorTick(plan.x, bar.y - 7, true));
+    previewLayer.appendChild(razorTick(plan.x, bar.y + bar.h + 7, false));
+  }
+
+  // A green dot means the blade has locked onto a unit line, so the
+  // pieces will come out as whole units
+  if (plan.locked && willCut && plan.host) {
+    previewLayer.appendChild(makeNode('circle', {
+      cx: plan.x, cy: plan.host.y - 16, r: 3.2,
+      fill: RAZOR_LOCK_INK, stroke: 'none', 'pointer-events': 'none'
+    }));
+  }
+}
+
+function resetRazorPreview() {
+  razorHover = null;
+  razorFlash = null;
+  if (razorFlashTimer) { clearTimeout(razorFlashTimer); razorFlashTimer = null; }
+}
+
+/* Hover preview. Kept as its own listener so the drag handler below is
+   left exactly as it was. */
+canvasSvg.addEventListener('pointermove', function (event) {
+  if (appState.activeTool !== 'razor' || pointerSession || appState.isMarking) { return; }
+  razorHover = { point: svgPoint(event.clientX, event.clientY), shift: event.shiftKey };
+  drawRazorPreview();
+});
+
+canvasSvg.addEventListener('pointerleave', function () {
+  if (appState.activeTool !== 'razor') { return; }
+  razorHover = null;
+  drawRazorPreview();
+});
+
+/* Holding or releasing Shift changes the preview from "cut this bar" to
+   "cut every bar this line crosses" without the pointer moving. */
+document.addEventListener('keydown', function (event) {
+  if (event.key !== 'Shift' || appState.activeTool !== 'razor' || !razorHover) { return; }
+  if (razorHover.shift) { return; }        // key repeat — nothing has changed
+  razorHover.shift = true;
+  drawRazorPreview();
+});
+document.addEventListener('keyup', function (event) {
+  if (event.key !== 'Shift' || appState.activeTool !== 'razor' || !razorHover) { return; }
+  razorHover.shift = false;
+  drawRazorPreview();
+});
 
 /* ── Floating input & split popover ──────────────────────────────── */
 
@@ -6690,6 +7000,8 @@ for (var t = 0; t < toolButtons.length; t++) {
       appState.activeTool = button.getAttribute('data-tool');
       clearSelection();
       renderSelection();
+      resetRazorPreview();
+      clearPreview();
       canvasSvg.setAttribute('class', 'tool-' + appState.activeTool);
       updateCanvasHint();
     });
@@ -6724,7 +7036,7 @@ revealBtn.addEventListener('click', toggleModelAnswer);
 
 /* ── Keyboard shortcuts ──────────────────────────────────────────── */
 
-var TOOL_SHORTCUTS = { v: 'select', b: 'bar', s: 'split', h: 'shade', t: 'label', c: 'brace', a: 'arrow', d: 'divider', g: 'dotted', '=': 'dotted', l: 'align', p: 'pen', e: 'eraser' };
+var TOOL_SHORTCUTS = { v: 'select', b: 'bar', s: 'split', r: 'razor', h: 'shade', t: 'label', c: 'brace', a: 'arrow', d: 'divider', g: 'dotted', '=': 'dotted', l: 'align', p: 'pen', e: 'eraser' };
 
 var NUDGE_KEYS = {
   ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1]
