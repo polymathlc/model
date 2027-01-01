@@ -1967,7 +1967,7 @@ input, button, select, textarea { font-family: inherit; }
       <div class="admin-field">
         <label for="openaiModelSelect">ChatGPT model</label>
         <select id="openaiModelSelect">
-          <option value="gpt-6.3-astra" selected>gpt-6.3-astra &mdash; strongest vision marking (recommended)</option>
+          <option value="gpt-6.1-sol" selected>gpt-6.1-sol &mdash; best value (recommended)</option>
         </select>
       </div>
 
@@ -7186,9 +7186,9 @@ function getStoredOpenAiModel() {
   // OpenAI switches every gpt-4 model off on 14 Jan 2027, so one saved earlier is read as the new default.
   try {
     var saved = localStorage.getItem(STORAGE_KEYS.openaiModel) || '';
-    return saved && !/^gpt-4/.test(saved) ? saved : 'gpt-6.3-astra';
+    return saved && !/^gpt-4/.test(saved) ? saved : 'gpt-6.1-sol';
   }
-  catch (e) { return 'gpt-6.3-astra'; }
+  catch (e) { return 'gpt-6.1-sol'; }
 }
 
 function getStoredMarkingEngine() {
