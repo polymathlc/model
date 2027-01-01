@@ -1967,10 +1967,7 @@ input, button, select, textarea { font-family: inherit; }
       <div class="admin-field">
         <label for="openaiModelSelect">ChatGPT model</label>
         <select id="openaiModelSelect">
-          <option value="gpt-4o-mini" selected>gpt-4o-mini &mdash; fast &amp; cheap (recommended)</option>
-          <option value="gpt-4o">gpt-4o &mdash; strongest vision marking</option>
-          <option value="gpt-4.1-mini">gpt-4.1-mini</option>
-          <option value="gpt-4.1">gpt-4.1</option>
+          <option value="gpt-6.3-astra" selected>gpt-6.3-astra &mdash; strongest vision marking (recommended)</option>
         </select>
       </div>
 
@@ -7186,8 +7183,12 @@ function getStoredOpenAiKey() {
 }
 
 function getStoredOpenAiModel() {
-  try { return localStorage.getItem(STORAGE_KEYS.openaiModel) || 'gpt-4o-mini'; }
-  catch (e) { return 'gpt-4o-mini'; }
+  // OpenAI switches every gpt-4 model off on 14 Jan 2027, so one saved earlier is read as the new default.
+  try {
+    var saved = localStorage.getItem(STORAGE_KEYS.openaiModel) || '';
+    return saved && !/^gpt-4/.test(saved) ? saved : 'gpt-6.3-astra';
+  }
+  catch (e) { return 'gpt-6.3-astra'; }
 }
 
 function getStoredMarkingEngine() {
@@ -7200,8 +7201,9 @@ function getStoredMarkingEngine() {
 async function askOpenAiVision(promptText, pngBase64, apiKey) {
   var body = {
     model: getStoredOpenAiModel(),
-    temperature: 0.2,
-    max_tokens: 900,
+    // A reasoning model takes no temperature, and its thinking is counted inside this limit.
+    max_completion_tokens: 5000,
+    reasoning_effort: 'low',
     response_format: { type: 'json_object' },
     messages: [
       {
